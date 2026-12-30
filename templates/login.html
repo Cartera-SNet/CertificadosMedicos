@@ -312,13 +312,11 @@
                     usuario:   credencialesOk.usuario,
                     password:  credencialesOk.password,
                     empresa:   empresa,
-                    empresas:  credencialesOk.empresas,
                 })
             });
             const data = await resp.json();
             if (!resp.ok || !data.success) throw new Error(data.error || 'Error al iniciar sesión');
 
-            sessionStorage.setItem('empresas', JSON.stringify(credencialesOk.empresas));
             sessionStorage.setItem('empresa',  empresa);
             sessionStorage.setItem('usuario',  credencialesOk.usuario);
             sessionStorage.setItem('servidor', credencialesOk.servidor);
@@ -333,6 +331,7 @@
 
     // ── Dropdown empresa custom ─────────────────────
     let _empresasData = [];
+    const esc = t => String(t ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 
     function poblarEmpresas(empresas) {
         _empresasData = empresas;
@@ -348,12 +347,11 @@
             return;
         }
         lista.innerHTML = empresas.map(e => {
-            const sede = e.sede ? `<span class="text-xs text-indigo-400 ml-1">· ${e.sede}</span>` : '';
             return `<div class="empresa-item px-3 py-2 cursor-pointer hover:bg-indigo-50 flex items-center gap-2 border-b border-gray-50 last:border-0"
-                        onclick="seleccionarEmpresa(${JSON.stringify(e).replace(/"/g, '&quot;')})"
-                        data-cod="${e.cod}">
-                        <span class="bg-indigo-100 text-indigo-700 font-bold text-xs px-1.5 py-0.5 rounded flex-shrink-0">${e.cod}</span>
-                        <span class="text-gray-700 text-xs truncate">${e.nombre}${sede ? ' · ' + e.sede : ''}</span>
+                        onclick="seleccionarEmpresa(${esc(JSON.stringify(e))})"
+                        data-cod="${esc(e.cod)}">
+                        <span class="bg-indigo-100 text-indigo-700 font-bold text-xs px-1.5 py-0.5 rounded flex-shrink-0">${esc(e.cod)}</span>
+                        <span class="text-gray-700 text-xs truncate">${esc(e.nombre + (e.sede ? ' · ' + e.sede : ''))}</span>
                     </div>`;
         }).join('');
     }

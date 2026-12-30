@@ -447,7 +447,7 @@
 
         <!-- Terminal de logs -->
         <div class="log-terminal overflow-y-auto custom-scroll p-3" style="height:384px;min-height:384px;max-height:384px;" id="logBox">
-            <div class="log-line info">[Sistema] Bot Certificaciones Médicas v2.0 — Listo.</div>
+            <div class="log-line info">[Sistema] Bot Certificaciones Médicas v{{ version }} — Listo.</div>
         </div>
 
     </div>
@@ -459,20 +459,51 @@
 <script>
 // ── Estado global ──────────────────────────────
 let casos = [];
-let polling = false;
-let timerInterval = null;
-let timerStart = null;
-let servidoresData = {};
+let proceso = null;         // el de ESTA pestaña: {id, estado, ...}. Su id va en la dirección (?p=)
+let sondeo = null;          // temporizador de actualización
+
+// Todo texto que venga de un archivo o de Esculapio se escapa antes de pintarlo
+const esc = t => String(t ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+// ── Llamadas al servidor ────────────────────────
+async function api(ruta, cuerpo) {
+    let resp;
+    try {
+        resp = await fetch(ruta, cuerpo === undefined ? { credentials: 'include' } : {
+            method: 'POST', credentials: 'include',
+            headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(cuerpo) });
+    } catch(_) { throw new Error('Sin conexión. Revisa tu internet.'); }
+    const data = await resp.json().catch(() => ({}));
+    if (resp.status === 401) { window.location.replace('/login'); throw new Error('Tu sesión venció'); }
+    if (!resp.ok) { const e = new Error(data.error || 'No se pudo completar la acción'); e.status = resp.status; throw e; }
+    return data;
+}
+
+const enCurso = p => !!p && (p.estado === 'en_curso' || p.estado === 'deteniendo');
+
+// Una pestaña no suelta su proceso mientras trabaja
+function ocupada() {
+    if (!enCurso(proceso)) return false;
+    alerta('Esta pestaña está procesando. Abre otra pestaña.', 'warn');
+    return true;
+}
 
 // ── Cambio de empresa en el bot ─────────────────────────────
 let _empresasBot = [];
 
 function abrirCambioEmpresa() {
+    if (ocupada()) return;
     const panel = document.getElementById('cambioEmpresaPanel');
     panel.classList.remove('hidden');
     document.getElementById('buscarEmpresaBot').value = '';
     renderEmpresasBot(_empresasBot);
     document.getElementById('buscarEmpresaBot').focus();
+}
+
+function ponerEmpresa(cod, nombre) {
+    sessionStorage.setItem('empresa', cod);
+    sessionStorage.setItem('empresa_nombre', nombre);
+    document.getElementById('lblEmpresaSesion').textContent = nombre;
 }
 
 function cerrarCambioEmpresa() {
@@ -501,9 +532,9 @@ function renderEmpresasBot(empresas) {
         const check  = e.cod === empresaActual ? '<i class="fas fa-check text-indigo-500 ml-auto"></i>' : '';
         const sede   = e.sede ? ` · ${e.sede}` : '';
         return `<div class="flex items-center gap-2 px-3 py-2 cursor-pointer ${activa} border-b border-gray-50 last:border-0 transition-colors"
-                    onclick="cambiarEmpresa(${JSON.stringify(e).replace(/"/g, '&quot;')})">
-                    <span class="bg-indigo-100 text-indigo-700 font-bold text-xs px-1.5 py-0.5 rounded flex-shrink-0">${e.cod}</span>
-                    <span class="text-gray-700 text-xs truncate flex-1">${e.nombre}${sede}</span>
+                    onclick="cambiarEmpresa(${esc(JSON.stringify(e))})">
+                    <span class="bg-indigo-100 text-indigo-700 font-bold text-xs px-1.5 py-0.5 rounded flex-shrink-0">${esc(e.cod)}</span>
+                    <span class="text-gray-700 text-xs truncate flex-1">${esc(e.nombre + sede)}</span>
                     ${check}
                 </div>`;
     }).join('');
@@ -511,13 +542,7 @@ function renderEmpresasBot(empresas) {
 
 async function cambiarEmpresa(e) {
     try {
-        const resp = await fetch('/api/auth/cambiar-empresa', {
-            method: 'POST',
-            credentials: 'include',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ empresa: e.cod })
-        });
-        if (!resp.ok) throw new Error('Error al cambiar empresa');
+        await api('/api/auth/cambiar-empresa', { empresa: e.cod });
 
         // Actualizar sessionStorage y UI
         const sede = e.sede ? ` · ${e.sede}` : '';
@@ -528,11 +553,12 @@ async function cambiarEmpresa(e) {
         const lblE = document.getElementById('lblEmpresaSesion');
         if (lblE) lblE.textContent = nombre;
 
+        soltarProceso();
         cerrarCambioEmpresa();
         alerta(`Empresa cambiada a ${e.cod} — ${e.nombre}`, 'ok');
 
     } catch(err) {
-        alerta('No se pudo cambiar la empresa', 'err');
+        alerta(err.message, 'err');
     }
 }
 
@@ -568,8 +594,9 @@ async function cargarSesion() {
 
         const usuario       = data.usuario        || ssUsuario;
         const servidor      = data.servidor       || ssSvr;
-        const empresa       = data.empresa        || ssEmpresa;
-        const empresaNombre = data.empresa_nombre || ssEmpNom || empresa;
+        const propia        = (data.empresas || []).find(e => e.cod === ssEmpresa);
+        const empresa       = propia ? propia.cod : data.empresa;
+        const empresaNombre = propia ? `${propia.cod} — ${propia.nombre}${propia.sede ? ' ' + propia.sede : ''}` : data.empresa_nombre;
 
         // Sincronizar sessionStorage con lo del servidor
         sessionStorage.setItem('usuario',        usuario);
@@ -659,46 +686,27 @@ function alerta(msg, tipo = 'info') {
     };
     const iconos = { ok: 'fa-check-circle', err: 'fa-times-circle', warn: 'fa-exclamation-triangle', info: 'fa-info-circle' };
     box.className = `border rounded-xl px-4 py-3 text-sm flex items-center gap-2 mb-3 ${colores[tipo] || colores.info}`;
-    box.innerHTML = `<i class="fas ${iconos[tipo] || iconos.info}"></i><span>${msg}</span>`;
+    box.innerHTML = `<i class="fas ${iconos[tipo] || iconos.info}"></i><span>${esc(msg)}</span>`;
     box.classList.remove('hidden');
     clearTimeout(box._t);
     box._t = setTimeout(() => box.classList.add('hidden'), 5000);
 }
 
-// ── Cronómetro ───────────────────────────────────
-let _timerInterval = null;
-let _timerStart    = null;
-
-function iniciarCronometro() {
-    _timerStart = Date.now();
-    _timerInterval = setInterval(() => {
-        const el = document.getElementById('timerDisplay');
-        if (!el) return;
-        const s   = Math.floor((Date.now() - _timerStart) / 1000);
-        const h   = String(Math.floor(s / 3600)).padStart(2,'0');
-        const m   = String(Math.floor((s % 3600) / 60)).padStart(2,'0');
-        const sec = String(s % 60).padStart(2,'0');
-        el.textContent = `${h}:${m}:${sec}`;
-    }, 1000);
+// ── Cronómetro (el tiempo lo lleva el servidor) ──
+let _reloj = { base: 0, desde: 0, anda: false };
+function pintarReloj() {
+    const s = _reloj.base + (_reloj.anda ? Math.floor((Date.now() - _reloj.desde) / 1000) : 0);
+    document.getElementById('timerDisplay').textContent =
+        [s / 3600, s % 3600 / 60, s % 60].map(n => String(Math.floor(n)).padStart(2, '0')).join(':');
 }
-
-function detenerCronometro() {
-    clearInterval(_timerInterval);
-    _timerInterval = null;
-}
-
-function reiniciarCronometro() {
-    detenerCronometro();
-    const el = document.getElementById('timerDisplay');
-    if (el) el.textContent = '00:00:00';
-    _timerStart = null;
-}
-
+function ponerReloj(segundos, anda) { _reloj = { base: segundos, desde: Date.now(), anda }; pintarReloj(); }
+setInterval(() => { if (_reloj.anda) pintarReloj(); }, 1000);
 
 // ── Cargar archivo ──────────────────────────────
 
 async function cargarArchivo(input) {
     if (!input.files[0]) return;
+    if (ocupada()) { input.value = ''; return; }
     const formData = new FormData();
     formData.append('file', input.files[0]);
     try {
@@ -708,6 +716,7 @@ async function cargarArchivo(input) {
         casos = data.casos;
         badgeCasos.textContent = `${casos.length} casos`;
         badgeCasos.style.display = 'inline-block';
+        soltarProceso();
         // Preview
         previewBody.innerHTML = '';
         casos.slice(0, 50).forEach((c, i) => {
@@ -715,7 +724,7 @@ async function cargarArchivo(input) {
             const nf  = c.NoFactura || nc;
             const pdf = `CM_${nf}.pdf`;
             const tr  = document.createElement('tr');
-            tr.innerHTML = `<td class="py-0.5 text-gray-400">${i+1}</td><td class="py-0.5 font-mono font-bold">${nc}</td><td class="py-0.5 font-mono text-amber-600">${nf}</td><td class="py-0.5 text-indigo-500">${pdf}</td>`;
+            tr.innerHTML = `<td class="py-0.5 text-gray-400">${i+1}</td><td class="py-0.5 font-mono font-bold">${esc(nc)}</td><td class="py-0.5 font-mono text-amber-600">${esc(nf)}</td><td class="py-0.5 text-indigo-500">${esc(pdf)}</td>`;
             previewBody.appendChild(tr);
         });
         if (casos.length > 50) {
@@ -727,7 +736,9 @@ async function cargarArchivo(input) {
         sTotal.textContent = casos.length;
         alerta(`${casos.length} casos cargados correctamente`, 'ok');
     } catch(e) {
-        alerta('Error: ' + e.message, 'err');
+        alerta(e.message, 'err');
+    } finally {
+        input.value = '';   // permite volver a subir el mismo archivo
     }
 }
 
@@ -740,158 +751,148 @@ function descargarPlantilla() {
 async function iniciarProceso() {
     if (casos.length === 0) return alerta('Carga el archivo con los casos primero', 'warn');
     const empresa = sessionStorage.getItem('empresa') || '';
-    if (!empresa) return alerta('Sesión sin empresa — vuelve a iniciar sesión', 'warn');
-
+    btnIniciar.disabled = true;
     try {
-        const resp = await fetch('/api/iniciar', {
-            method: 'POST',
-            credentials: 'include',
-            headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({ casos, empresa })
-        });
-        const data = await resp.json();
-        if (data.error) throw new Error(data.error);
-
-        btnIniciar.style.display = 'none';
-        btnDetener.style.display = 'flex';
-        zipBanner.classList.add('hidden');
-        setStatus('working');
-        iniciarCronometro();
-        startPolling();
+        const data = await api('/api/iniciar', { casos, empresa });
+        abrirProceso(data.id);
         alerta(`Procesando ${data.total} casos...`, 'info');
     } catch(e) {
-        alerta('Error: ' + e.message, 'err');
+        alerta(e.message, 'err');
+    } finally {
+        btnIniciar.disabled = false;
     }
 }
 
 // ── Detener ─────────────────────────────────────
 async function detenerProceso() {
-    btnDetener.disabled = true;
-    btnDetener.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Deteniendo...';
-    await fetch('/api/detener', { method: 'POST', credentials: 'include' });
-    alerta('Señal de parada enviada', 'warn');
-}
-
-// ── Limpiar vista (solo datos, no credenciales) ──
-function limpiarVista() {
-    ocultarBannerSesion();
-    casos = [];
-    logOffset = 0;
-    archivoInput.value = '';
-    badgeCasos.style.display = 'none';
-    previewCard.classList.add('hidden');
-    previewBody.innerHTML = '';
-    zipBanner.classList.add('hidden');
-    sTotal.textContent = sOk.textContent = sErr.textContent = '0';
-    alertBox.innerHTML = '';
-    logBox.innerHTML = '<div class="log-line info">[Sistema] Interfaz limpiada — lista para nuevo proceso.</div>';
-    btnIniciar.style.display = 'flex';
-    btnDetener.style.display = 'none';
-    btnDetener.disabled = false;
-    btnDetener.innerHTML = '<i class="fas fa-stop"></i> Detener';
-    setStatus('idle');
-    reiniciarCronometro();
-    polling = false;
-    // Las credenciales NO se borran
-}
-
-// ── Limpiar progreso (borra sesiones del servidor, pero mantiene credenciales) ──
-async function limpiarProgreso() {
-    if (!confirm('⚠️ Eliminar TODAS las sesiones guardadas. ¿Continuar?')) return;
+    if (!proceso) return;
     try {
-        const resp = await fetch('/api/limpiar-progreso', { method: 'POST', credentials: 'include' });
-        const data = await resp.json();
-        if (data.error) throw new Error(data.error);
-        alerta('Progreso limpiado', 'ok');
-        // Limpiar solo la vista, sin recargar página ni borrar credenciales
-        limpiarVista();
-        // Opcional: recargar el banner de sesión pendiente (ya no debería haber)
-        checkSesionPendiente();
-    } catch(e) {
-        alerta('Error: ' + e.message, 'err');
-    }
+        await api('/api/detener', { id: proceso.id });
+        alerta('Señal de parada enviada', 'warn');
+    } catch(e) { alerta(e.message, 'err'); }
+    actualizar();
 }
 
 function descargarZip() {
-    window.location.href = '/api/descargar-zip';
+    window.open('/api/descargar-zip?id=' + encodeURIComponent(proceso.id), '_blank');
 }
 
-// ── Polling ─────────────────────────────────────
-function startPolling() {
-    if (!polling) { polling = true; tick(); }
+// ── Vista ───────────────────────────────────────
+function vaciarDetalle(linea) {
+    logOffset = 0;
+    zipBanner.classList.add('hidden');
+    sTotal.textContent = sOk.textContent = sErr.textContent = '0';
+    loadIndicator.setAttribute('width', 0);
+    logBox.innerHTML = '';
+    if (linea) agregarLinea('info', linea);
+    setStatus('idle');
+    ponerReloj(0, false);
+    pintarBotones();
 }
 
-async function tick() {
-    if (!polling) return;
+function agregarLinea(nivel, texto) {
+    const div = document.createElement('div');
+    div.className = `log-line ${nivel}`;
+    div.textContent = texto;
+    aplicarFiltroLinea(div);
+    logBox.appendChild(div);
+}
+
+function pintarBotones() {
+    const anda = enCurso(proceso), parando = proceso?.estado === 'deteniendo';
+    btnIniciar.style.display = anda ? 'none' : 'flex';
+    btnDetener.style.display = anda ? 'flex' : 'none';
+    btnDetener.disabled = parando;
+    btnDetener.innerHTML = parando ? '<i class="fas fa-spinner fa-spin"></i> Deteniendo...' : '<i class="fas fa-stop"></i> Detener';
+}
+
+// Muestra un proceso en esta pestaña. Al recargar se recupera por la dirección.
+function abrirProceso(id) {
+    proceso = { id, estado: 'en_curso' };
+    history.replaceState(null, '', '/?p=' + id);
+    ocultarBannerSesion();
+    vaciarDetalle();
+    actualizar();
+}
+
+// Deja la pestaña libre. El proceso no se borra del servidor.
+function soltarProceso() {
+    if (!proceso) return;
+    clearTimeout(sondeo);
+    proceso = null;
+    history.replaceState(null, '', '/');
+    vaciarDetalle('[Sistema] Listo para un proceso nuevo.');
+}
+
+function limpiarVista() {
+    if (ocupada()) return;
+    ocultarBannerSesion();
+    soltarProceso();
+    casos = [];
+    badgeCasos.style.display = 'none';
+    previewCard.classList.add('hidden');
+    previewBody.innerHTML = '';
+    alertBox.classList.add('hidden');
+    vaciarDetalle('[Sistema] Interfaz limpiada — lista para nuevo proceso.');
+}
+
+// ── Papelera: borra solo el proceso de esta pestaña ──
+async function limpiarProgreso() {
+    if (ocupada()) return;
+    const id = proceso?.id || pendiente?.id;
+    if (!id) return limpiarVista();
+    if (!confirm('⚠️ Eliminar este proceso y su ZIP. ¿Continuar?')) return;
     try {
-        const resp  = await fetch(`/api/estado?offset=${logOffset}`, { credentials: 'include' });
-        const state = await resp.json();
-
-        sTotal.textContent = state.stats.total;
-        sOk.textContent    = state.stats.ok;
-        sErr.textContent   = state.stats.err;
-
-        // Barra de progreso en el robot
-        if (state.stats.total > 0) {
-            const pct = (state.stats.ok + state.stats.err) / state.stats.total;
-            const w = Math.round(pct * 54);
-            loadIndicator.setAttribute('width', w);
-        }
-
-        const newLogs = state.logs || [];
-        if (newLogs.length > 0) {
-            logOffset = state.log_offset || (logOffset + newLogs.length);
-            newLogs.forEach(l => {
-                const div = document.createElement('div');
-                div.className = `log-line ${l.level}`;
-                div.textContent = `[${l.ts}] ${l.msg}`;
-                aplicarFiltroLinea(div);
-                logBox.appendChild(div);
-            });
-            // Limpiar si hay demasiadas líneas
-            while (logBox.children.length > 1000) logBox.removeChild(logBox.firstChild);
-            logBox.scrollTop = logBox.scrollHeight;
-            if (state.running) setRobotSubState(newLogs);
-        }
-
-        if (state.finished) {
-            polling = false;
-            detenerCronometro();
-            btnIniciar.style.display = 'flex';
-            btnDetener.style.display = 'none';
-            btnDetener.disabled = false;
-            btnDetener.innerHTML = '<i class="fas fa-stop"></i> Detener';
-            if (state.error) {
-                setStatus('error');
-                alerta('Error crítico: ' + state.error, 'err');
-            } else {
-                setStatus('done');
-                if (state.zip_path) {
-                    zipBanner.classList.remove('hidden');
-                    const urlDescarga = state.zip_url || '/api/descargar-zip';
-                    const esB2 = !!state.zip_url;
-
-                    // Actualizar botón de descarga
-                    const btnZip = document.getElementById('btnDescargarZip');
-                    if (btnZip) btnZip.onclick = () => window.open(urlDescarga, '_blank');
-
-                    // Guardar URL en el link oculto
-                    const linkHref = document.getElementById('zipLinkHref');
-                    if (linkHref) linkHref.href = urlDescarga;
-
-                    alerta('¡Proceso completado! Click en "Descargar ZIP" para obtener los certificados.', 'ok');
-                }
-            }
-            return;
-        }
+        await api('/api/borrar', { id });
+        limpiarVista();
+        alerta('Progreso limpiado', 'ok');
+        checkSesionPendiente();
     } catch(e) {
-        console.warn(e);
+        alerta(e.message, 'err');
     }
-    setTimeout(tick, 800);
+}
+
+// ── Avance: solo el de esta pestaña y solo mientras trabaja ──
+async function actualizar() {
+    clearTimeout(sondeo);
+    if (!proceso) return;
+    const id = proceso.id;
+    let p;
+    try {
+        p = await api(`/api/estado?id=${encodeURIComponent(id)}&offset=${logOffset}`);
+    } catch(e) {
+        if (proceso?.id !== id) return;
+        if (e.status === 404) { soltarProceso(); alerta('Ese proceso ya no existe.', 'warn'); return; }
+        sondeo = setTimeout(actualizar, 3000);
+        return;
+    }
+    if (proceso?.id !== id) return;
+    const antes = proceso;
+    proceso = p;
+    ponerEmpresa(p.empresa, p.empresa_nombre);
+    sTotal.textContent = p.total;
+    sOk.textContent    = p.ok;
+    sErr.textContent   = p.err;
+    loadIndicator.setAttribute('width', p.total ? Math.round((p.ok + p.err) / p.total * 54) : 0);
+    if (p.log_offset > logOffset) {
+        logOffset = p.log_offset;
+        p.logs.forEach(l => agregarLinea(l.level, `[${l.ts}] ${l.msg}`));
+        while (logBox.children.length > 1000) logBox.removeChild(logBox.firstChild);
+        logBox.scrollTop = logBox.scrollHeight;
+    }
+    ponerReloj(p.segundos, enCurso(p));
+    setStatus(enCurso(p) ? 'working' : p.estado === 'error' ? 'error' : p.zip ? 'done' : 'idle');
+    pintarBotones();
+    zipBanner.classList.toggle('hidden', !p.zip);
+    if (enCurso(p)) { sondeo = setTimeout(actualizar, 800); return; }
+    if (!p.zip) mostrarBannerSesion(p);
+    else if (enCurso(antes) && antes.total) alerta('¡Proceso completado! Click en "Descargar ZIP" para obtener los certificados.', 'ok');
 }
 
 // ── Banner sesión pendiente ─────────────────────
+let pendiente = null;
 function mostrarBannerSesion(data) {
+    pendiente = data;
     const el = document.getElementById('bannerSesion');
     if (!el) return;
     el.innerHTML = `
@@ -902,7 +903,7 @@ function mostrarBannerSesion(data) {
                 </div>
                 <div>
                     <p class="text-sm font-semibold text-blue-800">Sesión interrumpida detectada</p>
-                    <p class="text-xs text-blue-500">${data.completadas} completados · ${data.pendientes} pendientes de ${data.total} · Servidor: ${data.servidor}</p>
+                    <p class="text-xs text-blue-500">${data.ok} completados · ${data.total - data.ok} pendientes de ${data.total} · ${esc(data.empresa_nombre)}</p>
                 </div>
             </div>
             <button onclick="reanudarSesion()" class="bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold px-4 py-2 rounded-xl flex items-center gap-1.5 transition-all">
@@ -913,38 +914,28 @@ function mostrarBannerSesion(data) {
 }
 
 function ocultarBannerSesion() {
+    pendiente = null;
     const el = document.getElementById('bannerSesion');
     if (el) el.style.display = 'none';
 }
 
 async function reanudarSesion() {
-    const empresa = sessionStorage.getItem('empresa') || '';
+    if (!pendiente || ocupada()) return;
+    const id = pendiente.id;
     try {
-        const resp = await fetch('/api/iniciar', {
-            method: 'POST',
-            credentials: 'include',
-            headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({ casos: [], empresa, reanudar: true })
-        });
-        const data = await resp.json();
-        if (data.error) throw new Error(data.error);
-        ocultarBannerSesion();
-        btnIniciar.style.display = 'none';
-        btnDetener.style.display = 'flex';
-        setStatus('working');
-        iniciarCronometro();
-        startPolling();
+        await api('/api/reanudar', { id });
+        abrirProceso(id);
         alerta('Reanudando sesión...', 'info');
     } catch(e) {
-        alerta('Error: ' + e.message, 'err');
+        alerta(e.message, 'err');
     }
 }
 
 async function checkSesionPendiente() {
     try {
-        const resp = await fetch('/api/sesion-pendiente', { credentials: 'include' });
-        const data = await resp.json();
-        if (data.existe) mostrarBannerSesion(data);
+        const d = await api('/api/procesos');
+        const p = d.procesos.find(x => !enCurso(x) && !x.zip);
+        if (p && !proceso) mostrarBannerSesion(p);
     } catch(_) {}
 }
 
@@ -952,6 +943,7 @@ async function checkSesionPendiente() {
 function agregarCasoManual() {
     const nc = document.getElementById('manualNoCuenta').value.trim();
     const nf = document.getElementById('manualNoFactura').value.trim();
+    if (ocupada()) return;
     if (!nc) { alerta('Ingresa al menos el NoCuenta', 'warn'); return; }
 
     if (casos.find(c => (c.NoCuenta || c) === nc)) {
@@ -959,6 +951,7 @@ function agregarCasoManual() {
         return;
     }
 
+    soltarProceso();
     casos.push({ NoCuenta: nc, NoFactura: nf || nc });
 
     badgeCasos.textContent = `${casos.length} casos`;
@@ -968,7 +961,7 @@ function agregarCasoManual() {
     const pdf = `CM_${nf || nc}.pdf`;
     const tr  = document.createElement('tr');
     tr.id = `manual_${nc}`;
-    tr.innerHTML = `<td class="py-0.5 text-gray-400">${casos.length}</td><td class="py-0.5 font-mono font-bold">${nc}</td><td class="py-0.5 font-mono text-amber-600">${nf || nc}</td><td class="py-0.5 text-indigo-500">${pdf}</td>`;
+    tr.innerHTML = `<td class="py-0.5 text-gray-400">${casos.length}</td><td class="py-0.5 font-mono font-bold">${esc(nc)}</td><td class="py-0.5 font-mono text-amber-600">${esc(nf || nc)}</td><td class="py-0.5 text-indigo-500">${esc(pdf)}</td>`;
     previewBody.appendChild(tr);
     previewCard.classList.remove('hidden');
 
@@ -1035,9 +1028,11 @@ function copiarLog() {
 
 // ── Init ─────────────────────────────────────────
 setStatus('idle');
-reiniciarCronometro();
-cargarSesion();
-checkSesionPendiente();
+cargarSesion().then(() => {
+    const id = new URLSearchParams(location.search).get('p');
+    if (id && /^[0-9a-f]{32}$/.test(id)) abrirProceso(id);
+    else checkSesionPendiente();
+});
 </script>
 </body>
 </html>
