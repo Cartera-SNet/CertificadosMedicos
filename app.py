@@ -28,6 +28,7 @@ try:
     EXCEL_OK = True
 except ImportError:
     EXCEL_OK = False
+    
 
 try:
     from PIL import Image
